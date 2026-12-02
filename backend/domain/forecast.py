@@ -8,6 +8,7 @@ from psycopg.types.json import Jsonb
 
 from core.errors import DomainError
 from core.jobs import enqueue
+from domain import forecast_versions
 from domain.stays import Ref, room, stay
 
 
@@ -57,22 +58,27 @@ def calculate(conn, code):
     rows = conn.execute("SELECT * FROM historic_breakfasts ORDER BY code").fetchall()
     if len(rows) < 8:
         raise DomainError(409, "Eight prior grouped breakfast services are needed")
+    # Estimates always use the version that is active when the job runs; a
+    # candidate under trial never feeds a live estimate.
+    version = forecast_versions.active(conn)
+    weights = forecast_versions.weights_for(version)
     pooled = (sum(row["no_shows"] for row in rows) + .5) / (sum(row["rooms"] for row in rows) + 1)
     alpha = 4 * pooled + .5
     beta = 4 * (1 - pooled) + .5
     support = 0
     for row in rows:
         matches = int(row["group_band"] == size) + int(row["departure_band"] == departure)
-        weight = (0, .25, 1)[matches]
+        weight = (weights["no_match"], weights["single_match"], weights["full_match"])[matches]
         alpha += weight * row["no_shows"]
         beta += weight * (row["rooms"] - row["no_shows"])
         if matches == 2:
             support += 1
     digest = sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest()
     model = {"prior_probability": pooled, "group_band": size.value, "departure_band": departure.value,
-             "historical_rows": len(rows), "matched_groups": support}
+             "historical_rows": len(rows), "matched_groups": support,
+             "version_id": version["id"], "weights": weights}
     return conn.execute(
-        "INSERT INTO room_forecasts(room_code,alpha,beta,no_show_probability,model,history_digest) "
-        "VALUES (%s,%s,%s,%s,%s,%s) RETURNING *",
-        (code, alpha, beta, alpha / (alpha + beta), Jsonb(model), digest),
+        "INSERT INTO room_forecasts(room_code,alpha,beta,no_show_probability,model,history_digest,version_id) "
+        "VALUES (%s,%s,%s,%s,%s,%s,%s) RETURNING *",
+        (code, alpha, beta, alpha / (alpha + beta), Jsonb(model), digest, version["id"]),
     ).fetchone()
